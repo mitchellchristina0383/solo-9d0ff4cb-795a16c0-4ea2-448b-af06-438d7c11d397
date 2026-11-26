@@ -1,0 +1,26 @@
+services:
+  restore-api:
+    build: .
+    image: k8s-backup-restore:1.0
+    container_name: k8s-backup-restore
+    ports:
+      - "8000:8000"
+    environment:
+      # Ticket/object state AND the simulated target live in this SQLite file.
+      RESTORE_DB_PATH: /data/restore.db
+    volumes:
+      - restore-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  restore-data:

@@ -1,0 +1,12 @@
+{
+  "apiVersion": "v1",
+  "kind": "ConfigMap",
+  "metadata": {
+    "name": "shared-config",
+    "namespace": "shop",
+    "uid": "foreign-fixed-uid"
+  },
+  "data": {
+    "keep": "already-in-target"
+  }
+}

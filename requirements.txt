@@ -1,0 +1,5 @@
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+# Pinned to the combination exercised by the test suite and scripts/e2e_check.py
+pydantic==2.14.4
+starlette==1.10.0

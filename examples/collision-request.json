@@ -1,0 +1,50 @@
+{
+  "job_id": "restore-collision-0001",
+  "namespace": "shop",
+  "objects": [
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": {
+        "name": "shared-config",
+        "namespace": "shop",
+        "uid": "src-uid-shared"
+      },
+      "data": {
+        "keep": "backup-value"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": {
+        "name": "shared-child",
+        "namespace": "shop",
+        "uid": "src-uid-shared-child",
+        "ownerReferences": [
+          {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "name": "shared-config",
+            "uid": "src-uid-shared"
+          }
+        ]
+      },
+      "data": {
+        "child": "yes"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": {
+        "name": "independent-config",
+        "namespace": "shop",
+        "uid": "src-uid-independent"
+      },
+      "data": {
+        "branch": "independent"
+      }
+    }
+  ]
+}

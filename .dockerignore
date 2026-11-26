@@ -1,0 +1,16 @@
+.git
+.gitignore
+.venv
+venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+data
+*.db
+*.db-wal
+*.db-shm
+# Not needed inside the runtime image
+tests
+scripts
+examples
+README.md
