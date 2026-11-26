@@ -30,7 +30,7 @@ pip install -r requirements-dev.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 # 另一个终端：
 python scripts/e2e_check.py        # 真机 uvicorn + 重启 + 全链路断言
-python -m pytest tests/ -q        # 18 个单元/接口测试
+python -m pytest tests/ -q        # 36 个单元/接口测试
 ```
 
 数据库路径由 `RESTORE_DB_PATH` 控制，默认 `./data/restore.db`，
@@ -88,6 +88,54 @@ curl -s -X POST localhost:8000/api/restore-jobs \
   -H 'Content-Type: application/json' --data @examples/collision-request.json
 ```
 
+### C. 恢复后 Service 仍指旧容器端口名 → 在线改配 targetPort
+
+值班场景：恢复出来的 `Service/web` 还把 `targetPort` 指到旧名字
+（`http-old`/`metrics-old`），新 Pod 的容器只暴露 `http-new`/`metrics-new`。
+改配按**乐观锁 + 就绪后端逐 Pod 核对**执行，任何一项不满足都整体不落库。
+
+1. `POST /api/restore-jobs`，提交
+   `examples/service-restore-demo.json`（单号 `service-remap-demo`）：
+   一个带 `spec.selector` 的 Service，两个就绪 Pod（`web-pod-a/b`，
+   容器端口号各不相同），外加一个 `Pending` 的 `web-pod-starting`。
+2. `GET /api/services/effective?namespace=shop&service_name=web`：
+   查看当前 `resourceVersion`、就绪后端数和每个 Service 端口的逐 Pod 解析；
+   旧名字在 `web-pod-b` 上找不到，会出现在 `unresolved` 里。
+3. 先故意带一个错误的 `resourceVersion` 调
+   **`POST /api/services/reconfigure`** → **409**，响应说明版本已过期，
+   Service 配置和版本保持不变。
+4. 把第 2 步查到的真实 `resourceVersion` 填入
+   `examples/service-reconfigure-request.json` 后再提交：
+   - 两个 Service 端口（80/TCP、8080/TCP）原子改配到新名字；
+   - 响应按 **Pod × Service 端口**返回实际端口号
+     （`web-pod-a=8081/9090`、`web-pod-b=18081/19090`，端口号可因 Pod 而异）；
+   - `Pending` Pod 不参与核对，只在 `unresolved` 中说明；
+   - 成功后 `metadata.resourceVersion` 递增，再次 GET 即可查到生效配置，
+     **重启进程后同样可查**（配置持久化在同一个 SQLite 卷）。
+5. 想复现“端口歧义”：再恢复一个带两个同名 `http-v2` 容器端口的就绪 Pod，
+   然后请求改配到 `http-v2` → **400**，响应列出全部候选，Service 原样保留。
+
+```bash
+curl -s -X POST localhost:8000/api/restore-jobs \
+  -H 'Content-Type: application/json' --data @examples/service-restore-demo.json
+
+RV=$(curl -s "localhost:8000/api/services/effective?namespace=shop&service_name=web" \
+  | python -c "import sys,json; print(json.load(sys.stdin)['resource_version'])")
+
+python - "$RV" <<'PY'
+import json, sys, urllib.request
+payload = json.load(open("examples/service-reconfigure-request.json"))
+payload["resource_version"] = sys.argv[1]
+req = urllib.request.Request(
+    "http://localhost:8000/api/services/reconfigure",
+    data=json.dumps(payload).encode(),
+    headers={"Content-Type": "application/json"}, method="POST")
+print(urllib.request.urlopen(req).read().decode())
+PY
+
+curl -s "localhost:8000/api/services/effective?namespace=shop&service_name=web"
+```
+
 ---
 
 ## 3. HTTP 接口
@@ -101,6 +149,8 @@ curl -s -X POST localhost:8000/api/restore-jobs \
 | `POST /api/restore` | 宽松入口：单个 K8s 对象 / 对象数组 / `v1/List` / 标准信封 |
 | `GET /api/target/objects?namespace=` | 查看模拟目标中的对象（含完整 manifest、新 UID、来源标记） |
 | `POST /api/target/objects` | 向模拟目标种入“外来对象”，用于撞名实验 |
+| `POST /api/services/reconfigure` | **Service targetPort 改配**：提交命名空间、Service 名、当前 resourceVersion 与逐端口新名字；就绪后端逐 Pod 核对通过才整体生效 |
+| `GET /api/services/effective` | **查询生效配置**：当前 targetPort、resourceVersion 与每个就绪 Pod 解析出的实际容器端口号（重启后可查） |
 | `GET /healthz`、`/docs`、`/redoc` | 健康检查与文档 |
 
 提交信封：
@@ -125,17 +175,18 @@ curl -s -X POST localhost:8000/api/restore-jobs \
 
 ```
 app/
-  main.py      # FastAPI 应用工厂、路由、启动时恢复 stale running 工单
-  schemas.py   # Pydantic 模型 + /docs 内置示例
-  service.py   # 开工单、请求哈希、视图组装
-  restore.py   # 校验（多属主/环/命名空间/重名）、拓扑排序、恢复状态机
-  target.py    # 模拟新集群：唯一约束、新 UID、丢回执故障
-  db.py        # SQLite 表与事务（jobs / objects / target_objects / fault_rules）
-  kube.py      # manifest 清洗、来源注解、ownerReference 改写
-  config.py    # 状态常量与 DB 路径
+  main.py        # FastAPI 应用工厂、路由、启动时恢复 stale running 工单
+  schemas.py     # Pydantic 模型 + /docs 内置示例
+  service.py     # 开工单、请求哈希、视图组装
+  restore.py     # 校验（多属主/环/命名空间/重名）、拓扑排序、恢复状态机
+  reconfigure.py # Service targetPort 改配：选择器/就绪核对、两段式复查、命名空间锁与乐观写
+  target.py      # 模拟新集群：唯一约束、新 UID、丢回执故障
+  db.py          # SQLite 表与事务（jobs / objects / target_objects / fault_rules，含条件更新）
+  kube.py        # manifest 清洗、来源注解、ownerReference 改写
+  config.py      # 状态常量与 DB 路径
 scripts/e2e_check.py   # 真 uvicorn 进程 + SIGTERM/重启 的端到端断言
-tests/                 # 18 个 pytest + FastAPI TestClient 用例
-examples/              # 可直接 @file 提交的 JSON
+tests/                 # 36 个 pytest + FastAPI TestClient 用例
+examples/              # 可直接 @file 提交的 JSON（含 service-* 改配示例）
 Dockerfile docker-compose.yml
 ```
 
@@ -200,6 +251,47 @@ pending` 就判 `incomplete`，提示重试；全部确认后，按是否存在�
   幂等对账（e2e 中用“手动把单子置 running 再重启”验证了自动续跑）。
 - 单工单一把进程内非阻塞锁，重复点 retry 不会并发执行，正在跑时返回 409。
 
+### Service targetPort 改配（`app/reconfigure.py`）
+
+适用对象：带非空 `spec.selector` 的 Service（无选择器的 Service/
+ExternalName 等直接 400 拒绝）。整个流程在一把**命名空间级锁**内完成，
+恢复工单不取这把锁，因此其他命名空间的恢复可以照常写入。
+
+1. **身份与版本**：按 `(Service, namespace, name)` 取目标对象；不存在 404。
+   请求里的 `resourceVersion` 必须等于当前版本，否则返回 409 并带上当前
+   版本号，Service 配置与版本一律不动。
+2. **后端集合**：枚举同命名空间全部 Pod，只保留
+   `metadata.labels` 满足 Service 选择器且 `status.phase=Running` +
+   `Ready=True` 的 Pod；一个就绪后端都没有 → 409。未就绪/不匹配的 Pod
+   在 `GET /api/services/effective` 的 `unresolved` 中说明原因。
+3. **逐端口逐 Pod 核对**：每个待改端口（按 Service 端口号 + 协议定位）
+   必须在每个就绪 Pod 的**普通容器**（不含 init 容器）里，按“新端口名 +
+   Service 端口协议”找到**唯一**容器端口；找不到报缺失、多于一个报歧义，
+   400 并逐条列出 Pod 与候选，整单不落库。端口号逐 Pod 解析，允许不同。
+4. **两段式复查**：第一次核对通过后、写库前，重新读取 Service 和 Pod
+   集合再核对一遍——核对期间新增的匹配就绪 Pod 会被纳入；若 Service
+   版本在此期间被别的写操作移动，则按版本过期 409 处理。
+5. **条件写**：`Store.target_update` 在同一 SQLite 事务里比对
+   `resourceVersion` 后才更新 manifest，并签发严格递增的新
+   `resourceVersion`；只改被请求端口的 `targetPort`，其余配置
+   （selector、端口号、协议、名字等）原样保留。
+6. **响应与查询**：成功响应按 Pod × Service 端口给出
+   `actual_port`/`container_name`；`GET /api/services/effective`
+   直接读持久化目标，重启后仍能查到生效配置与逐 Pod 实际端口。
+
+失败语义汇总：
+
+| 情况 | 状态码 | Service 是否被修改 |
+| --- | --- | --- |
+| Service 不存在 | 404 | — |
+| 无 `spec.selector` | 400 | 否 |
+| `resourceVersion` 过期/期间被改 | 409 | 否（保留配置与版本） |
+| 没有就绪匹配后端 | 409 | 否 |
+| 请求的 Service 端口不存在 | 400 | 否 |
+| 新端口名在某后端缺失/歧义、协议不匹配 | 400 | 否（问题逐条列出） |
+| 同一 Service 端口在请求中重复 | 422 | 否（schema 校验） |
+| 全部核对通过 | 200 | 是，版本递增 |
+
 ---
 
 ## 5. 实测结果
@@ -208,16 +300,30 @@ pending` 就判 `incomplete`，提示重试；全部确认后，按是否存在�
 校验，**镜像构建和 `docker compose up` 需在有 Docker 的环境执行**；应用本身
 已用等价的本地 uvicorn + 同一个 SQLite 卷完整实测：
 
-- `python -m pytest tests/ -q`：**18 passed**
+- `python -m pytest tests/ -q`：**36 passed**
   - 正常三层属主链与新 UID/ownerRef 改写；
   - 丢回执 → 重试 `adopted`、不重复创建、子资源拿到新属主 UID；
   - 同单重放幂等；外来同名冲突 + 三级子树跳过 + 独立分支成功；
   - 多属主 / 环 / 命名空间不一致 / 重名 400；异重体同单号 409；
   - 跨“进程”（新建 app/同 DB 文件）状态与 UID 存活、retry 续跑；
-  - 启动自动恢复 stale `running` 单；宽松 `/api/restore` 入口。
+  - 启动自动恢复 stale `running` 单；宽松 `/api/restore` 入口；
+  - Service 改配 happy path（逐 Pod 端口号不同、未就绪 Pod 排除、
+    协议大小写）、版本过期 409 且配置/版本不变、无就绪后端 409、
+    端口缺失与**歧义** 400（含候选与原因）、协议不匹配、无选择器 400、
+    未知 Service 端口、重复改配项 422、多端口原子性；
+  - **恢复与改配交错**：核对期间新增的同/跨命名空间就绪 Pod 被纳入后端；
+    核对期间 Service 被并发改写 → 版本过期、改配不落库；其他命名空间恢复
+    在改配进行中照常提交；改配结果跨进程重启后仍可经
+    `/api/services/effective` 查询。
 - `python scripts/e2e_check.py`：真实启动两次 uvicorn（中间 SIGTERM +
   改写一单为 `running` 模拟中途被杀），**全部断言 PASS**，覆盖
-  `/docs` 可访问、丢回执、撞名、重启后查询/续跑/自动恢复。
+  `/docs` 可访问、丢回执、撞名、重启后查询/续跑/自动恢复，以及场景 D：
+  Service 改配的旧名不可解析、过期版本 409、双端口原子改配、逐 Pod 实际
+  端口、歧义端口 400 且配置保留、新增后端纳入、重启后生效配置与版本存活。
+- 另起真实 uvicorn 手工验证：`/docs` 返回 Swagger UI（200），
+  `/openapi.json` 含 `service-reconfiguration` 分组、请求示例与
+  请求/响应 schema；按上文 curl 流程完整演示了“恢复 → 查版本 →
+  过期版本 409 → 改配 200 → 生效查询 → 其他命名空间恢复正常”。
 
 ---
 
@@ -225,18 +331,30 @@ pending` 就判 `incomplete`，提示重试；全部确认后，按是否存在�
 
 1. **未在本沙箱实跑 Docker**：无 docker 可执行文件/守护进程；`Dockerfile`
    与 `docker-compose.yml` 按标准 python:3.11-slim + 命名卷编写并通过 YAML
-   校验，首次在有 Docker 的机器上 `--build` 即会联网装锁定版本依赖。
+   校验（镜像标签随版本更新为 `k8s-backup-restore:1.1`），首次在有 Docker
+   的机器上 `--build` 即会联网装锁定版本依赖。
 2. **单副本假设**：SQLite + 进程内工单锁只支持一个 uvicorn worker/副本
-   （Compose 未开多副本）。水平扩展需换 Postgres/etcd 并加工单租约。
+   （Compose 未开多副本）。水平扩展需换 Postgres/etcd 并加工单租约；
+   改配的乐观条件写已经按独立事务实现，迁移后可直接复用。
 3. **目标是本地模拟器**，不是真正的 Kubernetes。接真集群时新增一个
-   `KubeTarget`（create/get，正确处理 409 与 timeout/unknown 两类错误）
-   即可，编排与状态机不用改；“丢回执”对应真实的超时/连接重置后对账。
+   `KubeTarget`（create/get/update，正确处理 409 与 timeout/unknown 两类
+   错误）即可，编排与状态机不用改；“丢回执”对应真实的超时/连接重置后
+   对账，改配对应真实的 Service update 冲突（HTTP 409，reason=Conflict）。
 4. **命名空间范围**：按需求只处理同一命名空间对象；`Namespace`、CRD、
    ClusterRole 等集群级资源没有做作用域特判。
 5. **配置保留策略偏宽**：当前除服务端元数据外原样保留（含 `status`、
    `spec` 中可能不可变/依赖环境的字段）。生产恢复工具通常还要处理
    `status` 子资源、不可变字段清洗、StorageClass/PV 重绑定、webhook/
    CRD/接受顺序、镜像与密钥等。
-6. **无鉴权/TLS**，CORS `*`，仅适合内网演示；故障注入接口也未加保护。
-7. 故障规则按单号持久化计数（`lose_receipt_times`），目前只能在提交时声明，
-   尚未提供运行时修改/全局 chaos 开关接口。
+6. **Service 改配的模拟边界**：
+   - 只支持简单 `matchLabels` 等值选择器，未实现 `matchExpressions`/
+     集合选择器，也未实现 headless Service、`publishNotReadyAddresses`、
+     EndpointSlice 拓扑/端点切片对象本身；
+   - Pod 就绪以 manifest 中的 `status.phase` + `Ready` 条件为准，
+     不模拟 kubelet 探针翻转；init 容器端口不参与匹配；
+   - 只接受**字符串型新 targetPort 名**（数字 targetPort 不在本次需求内）；
+   - 没有删除/回滚接口，改配历史只体现在 resourceVersion 与持久化
+     manifest 上，需要审计可再加一张改配事件表。
+7. **无鉴权/TLS**，CORS `*`，仅适合内网演示；故障注入接口也未加保护。
+8. 故障规则按单号持久化计数（`lose_receipt_times`），目前只能在提交时
+   声明，尚未提供运行时修改/全局 chaos 开关接口。

@@ -1,0 +1,9 @@
+{
+  "namespace": "shop",
+  "service_name": "web",
+  "resource_version": "replace-with-current-resourceVersion",
+  "changes": [
+    {"port": 80, "protocol": "TCP", "new_target_port_name": "http-new"},
+    {"port": 8080, "protocol": "TCP", "new_target_port_name": "metrics-new"}
+  ]
+}

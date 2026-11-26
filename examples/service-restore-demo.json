@@ -1,0 +1,113 @@
+{
+  "job_id": "service-remap-demo",
+  "namespace": "shop",
+  "objects": [
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "web",
+        "namespace": "shop",
+        "uid": "src-uid-svc-web",
+        "labels": {"app": "web"}
+      },
+      "spec": {
+        "selector": {"app": "web"},
+        "ports": [
+          {"name": "http", "port": 80, "protocol": "TCP", "targetPort": "http-old"},
+          {"name": "metrics", "port": 8080, "protocol": "TCP", "targetPort": "metrics-old"}
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "web-pod-a",
+        "namespace": "shop",
+        "uid": "src-uid-pod-a",
+        "labels": {"app": "web", "pod-template-hash": "aaaaa"}
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "web",
+            "image": "nginx:1.27",
+            "ports": [
+              {"name": "http-new", "containerPort": 8081, "protocol": "TCP"},
+              {"name": "metrics-new", "containerPort": 9090, "protocol": "TCP"},
+              {"name": "http-old", "containerPort": 8080, "protocol": "TCP"}
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "conditions": [
+          {"type": "Initialized", "status": "True"},
+          {"type": "Ready", "status": "True"},
+          {"type": "ContainersReady", "status": "True"}
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "web-pod-b",
+        "namespace": "shop",
+        "uid": "src-uid-pod-b",
+        "labels": {"app": "web", "pod-template-hash": "bbbbb"}
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "web",
+            "image": "nginx:1.27",
+            "ports": [
+              {"name": "http-new", "containerPort": 18081, "protocol": "TCP"},
+              {"name": "metrics-new", "containerPort": 19090, "protocol": "TCP"}
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "conditions": [
+          {"type": "Initialized", "status": "True"},
+          {"type": "Ready", "status": "True"},
+          {"type": "ContainersReady", "status": "True"}
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "web-pod-starting",
+        "namespace": "shop",
+        "uid": "src-uid-pod-c",
+        "labels": {"app": "web", "pod-template-hash": "ccccc"}
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "web",
+            "image": "nginx:1.27",
+            "ports": [
+              {"name": "http-new", "containerPort": 28081, "protocol": "TCP"},
+              {"name": "metrics-new", "containerPort": 29090, "protocol": "TCP"}
+            ]
+          }
+        ]
+      },
+      "status": {
+        "phase": "Pending",
+        "conditions": [
+          {"type": "Initialized", "status": "True"},
+          {"type": "Ready", "status": "False", "reason": "ContainersNotReady"}
+        ]
+      }
+    }
+  ]
+}

@@ -18,6 +18,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import __version__
 from .config import default_db_path
 from .db import Store
+from .reconfigure import (
+    ReconfigureError,
+    effective_service,
+    reconfigure_service,
+)
 from .restore import JobValidationError, try_run_job
 from .schemas import (
     FOREIGN_OBJECT_EXAMPLE,
@@ -25,6 +30,10 @@ from .schemas import (
     JobOut,
     JobSummaryOut,
     RestoreJobCreate,
+    SERVICE_RECONFIGURE_OPENAPI_EXTRA,
+    EffectiveServiceOut,
+    ServiceReconfigureIn,
+    ServiceReconfigureOut,
     TargetObjectOut,
 )
 from .service import job_summaries, job_view, open_job
@@ -68,7 +77,13 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
             "survive restarts.\n\n"
             "**Quick demo in /docs:** open `POST /api/restore-jobs`, use the "
             "prefilled `restore-demo-0001` example (one lost receipt), call it "
-            "once, then call `POST /api/restore-jobs/restore-demo-0001/retry`."
+            "once, then call `POST /api/restore-jobs/restore-demo-0001/retry`.\n\n"
+            "**Service targetPort reconfiguration:** after a restore, a "
+            "selector-based Service can be remapped to new named container "
+            "ports via `POST /api/services/reconfigure` (optimistic "
+            "resourceVersion + per-Pod readiness verification); "
+            "`GET /api/services/effective` shows the persisted effective "
+            "configuration and per-Pod resolved port numbers."
         ),
         lifespan=lifespan,
     )
@@ -251,6 +266,45 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
         except TargetConflict as exc:
             raise HTTPException(status_code=409, detail={"message": str(exc)})
         return planted
+
+    # ---------------- Service targetPort reconfiguration ----------------
+
+    @app.post(
+        "/api/services/reconfigure",
+        response_model=ServiceReconfigureOut,
+        tags=["service-reconfiguration"],
+        summary="Remap a restored Service's named targetPorts after backend verification",
+        openapi_extra=SERVICE_RECONFIGURE_OPENAPI_EXTRA,
+    )
+    def reconfigure_service_port(payload: ServiceReconfigureIn) -> dict[str, Any]:
+        store: Store = app.state.store
+        target: SimulatedTarget = app.state.target
+        try:
+            return reconfigure_service(store, target, payload)
+        except ReconfigureError as exc:
+            detail: dict[str, Any] = {"message": exc.message}
+            if exc.issues:
+                detail["issues"] = exc.issues
+            raise HTTPException(status_code=exc.status_code, detail=detail)
+
+    @app.get(
+        "/api/services/effective",
+        response_model=EffectiveServiceOut,
+        tags=["service-reconfiguration"],
+        summary="Query a Service's effective targetPorts and per-Pod resolved ports",
+    )
+    def get_effective_service(
+        namespace: str = Query(..., min_length=1),
+        service_name: str = Query(..., min_length=1, alias="service_name"),
+    ) -> dict[str, Any]:
+        target: SimulatedTarget = app.state.target
+        try:
+            return effective_service(target, namespace, service_name)
+        except ReconfigureError as exc:
+            detail = {"message": exc.message}
+            if exc.issues:
+                detail["issues"] = exc.issues
+            raise HTTPException(status_code=exc.status_code, detail=detail)
 
     return app
 

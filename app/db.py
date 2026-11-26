@@ -388,3 +388,42 @@ class Store:
                 ),
             )
             self._conn.commit()
+
+    def target_update(
+        self,
+        kind: str,
+        namespace: str,
+        name: str,
+        manifest: dict[str, Any],
+        new_resource_version: str,
+        *,
+        expected_resource_version: str,
+    ) -> dict[str, Any] | None:
+        """Optimistic-concurrency update of a target object.
+
+        Returns the fresh row when the stored ``resource_version`` still
+        equals ``expected_resource_version``; returns ``None`` when the object
+        is gone or its version has moved (the caller must then report a stale
+        version without changing anything).
+        """
+        with self._lock:
+            current = self._conn.execute(
+                "SELECT resource_version FROM target_objects "
+                "WHERE kind=? AND namespace=? AND name=?",
+                (kind, namespace, name),
+            ).fetchone()
+            if current is None or current["resource_version"] != expected_resource_version:
+                return None
+            self._conn.execute(
+                "UPDATE target_objects SET manifest=?, resource_version=? "
+                "WHERE kind=? AND namespace=? AND name=?",
+                (
+                    json.dumps(manifest, ensure_ascii=False),
+                    new_resource_version,
+                    kind,
+                    namespace,
+                    name,
+                ),
+            )
+            self._conn.commit()
+        return self.target_get(kind, namespace, name)

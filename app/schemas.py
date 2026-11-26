@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class FaultRuleIn(BaseModel):
@@ -291,3 +291,168 @@ class TargetObjectOut(BaseModel):
     provenance_key: str | None
     manifest: dict[str, Any]
     created_at: str
+
+
+# --------------------------------------------------------------------------- #
+# Service targetPort reconfiguration
+# --------------------------------------------------------------------------- #
+
+# Kubernetes port names: 1-15 chars, [a-z0-9-], must contain a letter.
+PORT_NAME_PATTERN = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+
+
+class PortReconfigureIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    port: int = Field(
+        ge=1,
+        le=65535,
+        description=(
+            "Service `spec.ports[].port` that must be re-pointed. A Service "
+            "port is identified by this number together with `protocol`."
+        ),
+        examples=[80],
+    )
+    protocol: str = Field(
+        default="TCP",
+        description="Service port protocol (`TCP`/`UDP`/`SCTP`), case-insensitive.",
+        examples=["TCP"],
+    )
+    new_target_port_name: str = Field(
+        min_length=1,
+        max_length=15,
+        pattern=PORT_NAME_PATTERN,
+        description=(
+            "New named targetPort. In every ready backend Pod it must resolve "
+            "to exactly one container port whose protocol matches the Service "
+            "port protocol. Numeric targetPorts are not accepted here: the "
+            "operator must remap to a named container port."
+        ),
+        examples=["http-new"],
+    )
+
+    def normalized_protocol(self) -> str:
+        return self.protocol.strip().upper()
+
+
+class ServiceReconfigureIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    namespace: str = Field(min_length=1, max_length=253, examples=["shop"])
+    service_name: str = Field(min_length=1, max_length=253, examples=["web"])
+    resource_version: str = Field(
+        min_length=1,
+        description=(
+            "The Service's current `metadata.resourceVersion`. Re-read it via "
+            "GET /api/services/effective (or /api/target/objects) before "
+            "calling; a stale version is rejected without any configuration "
+            "change."
+        ),
+        examples=["1764000000000000"],
+    )
+    changes: list[PortReconfigureIn] = Field(
+        min_length=1,
+        description="One entry per Service port whose targetPort name must change.",
+    )
+
+    @model_validator(mode="after")
+    def _reject_duplicate_service_ports(self) -> "ServiceReconfigureIn":
+        seen: set[tuple[int, str]] = set()
+        for change in self.changes:
+            key = (change.port, change.normalized_protocol())
+            if key in seen:
+                raise ValueError(
+                    f"duplicate change for Service port {change.port}/"
+                    f"{change.normalized_protocol()}: each Service port may "
+                    "appear at most once"
+                )
+            seen.add(key)
+        return self
+
+
+class BackendPortOut(BaseModel):
+    pod_name: str
+    pod_uid: str
+    container_name: str
+    target_port_name: str | None = Field(
+        default=None,
+        description="Named targetPort used for resolution; null when the Service "
+        "port references a numeric targetPort instead of a name.",
+    )
+    actual_port: int = Field(description="Resolved container port number; may differ per Pod.")
+
+
+class ReconfiguredPortOut(BaseModel):
+    service_port: int
+    protocol: str
+    new_target_port_name: str
+    backends: list[BackendPortOut]
+
+
+class ServiceReconfigureOut(BaseModel):
+    kind: str
+    namespace: str
+    name: str
+    uid: str
+    resource_version: str = Field(description="New resourceVersion minted by the applied reconfiguration.")
+    change_count: int
+    backend_count: int
+    changes: list[ReconfiguredPortOut]
+
+
+class EffectiveServicePortOut(BaseModel):
+    service_port: int
+    protocol: str
+    target_port: str | int | None = Field(
+        description="Currently configured targetPort (a name when remapped, a number otherwise)."
+    )
+    ready_backend_count: int
+    backends: list[BackendPortOut] = Field(
+        description="Resolution of this Service port against the current ready Pods."
+    )
+    unresolved: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Non-ready or label-matching Pods where the port cannot be resolved right now.",
+    )
+
+
+class EffectiveServiceOut(BaseModel):
+    kind: str
+    namespace: str
+    name: str
+    uid: str
+    resource_version: str
+    selector: dict[str, str]
+    ready_pod_count: int
+    ports: list[EffectiveServicePortOut]
+
+
+SERVICE_RECONFIGURE_EXAMPLE: dict[str, Any] = {
+    "namespace": "shop",
+    "service_name": "web",
+    "resource_version": "fill-in-from-GET /api/services/effective",
+    "changes": [
+        {"port": 80, "protocol": "TCP", "new_target_port_name": "http-new"},
+        {"port": 8080, "protocol": "TCP", "new_target_port_name": "metrics-new"},
+    ],
+}
+
+SERVICE_RECONFIGURE_OPENAPI_EXTRA: dict[str, Any] = {
+    "requestBody": {
+        "content": {
+            "application/json": {
+                "examples": {
+                    "web-remap": {
+                        "summary": "Remap Service/web's TCP ports to new named targetPorts",
+                        "description": (
+                            "Copy the current resourceVersion from "
+                            "GET /api/services/effective?namespace=shop&service_name=web "
+                            "into the request before executing."
+                        ),
+                        "value": SERVICE_RECONFIGURE_EXAMPLE,
+                    }
+                }
+            }
+        }
+    }
+}

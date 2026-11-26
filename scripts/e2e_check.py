@@ -9,13 +9,17 @@ restart) and verifies over real HTTP:
   2. foreign same kind/name -> conflict + subtree skip, independent branch ok;
   3. every ticket/UID is queryable by ticket number;
   4. after process restart state survives, a pending ticket can continue, and
-     a stale 'running' ticket is automatically resumed on startup.
+     a stale 'running' ticket is automatically resumed on startup;
+  5. Service targetPort reconfiguration: readiness/selector verification,
+     stale versions, per-Pod port numbers, ambiguous-port rejection, late
+     backends and persistence of the effective configuration across restart.
 
 Run:  /tmp/venv/bin/python scripts/e2e_check.py
 (or any python with fastapi + uvicorn + httpx installed)
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sqlite3
@@ -203,6 +207,190 @@ def phase_pending_tickets(client: httpx.Client) -> None:
     check(r.status_code == 201, "second pending ticket opened (will be marked running+killed)")
 
 
+def phase_service_reconfigure(client: httpx.Client) -> tuple[str, str]:
+    print("\n=== Scenario D: Service targetPort reconfiguration on the simulated target ===")
+    example_path = ROOT / "examples" / "service-restore-demo.json"
+    r = client.post("/api/restore-jobs", json=json.loads(example_path.read_text()), timeout=10)
+    check(r.status_code == 201, "restore Service + Pods demo ticket -> 201")
+    check(r.json()["status"] == "completed", "demo ticket completed")
+
+    # Effective query before remap: old named ports cannot resolve on pods
+    # whose containers only expose the new names.
+    eff = client.get(
+        "/api/services/effective",
+        params={"namespace": "shop", "service_name": "web"},
+    )
+    check(eff.status_code == 200, "GET /api/services/effective -> 200")
+    before = eff.json()
+    check(before["ready_pod_count"] == 2, "only the two Running/Ready pods are backends")
+    check(before["ports"][0]["target_port"] == "http-old", "Service still points at old port name")
+    unresolved_pods = {u["pod_name"] for u in before["ports"][0]["unresolved"] or []}
+    check(
+        {"web-pod-b", "web-pod-starting"} <= unresolved_pods,
+        "unready pod and pod missing the old named port show as unresolved",
+    )
+    check(
+        "web-7d9f6b8c5-abcde" in unresolved_pods,
+        "selector-matching restored Pod without Ready condition is also excluded",
+    )
+    old_rv = before["resource_version"]
+
+    # Stale version is rejected first.
+    stale = client.post(
+        "/api/services/reconfigure",
+        json={
+            "namespace": "shop",
+            "service_name": "web",
+            "resource_version": "definitely-stale",
+            "changes": [{"port": 80, "protocol": "TCP", "new_target_port_name": "http-new"}],
+        },
+    )
+    check(stale.status_code == 409, "stale resourceVersion -> 409")
+    check(
+        "no configuration was changed" in stale.json()["detail"]["message"],
+        "stale-version error promises no mutation",
+    )
+    untouched = client.get(
+        "/api/services/effective",
+        params={"namespace": "shop", "service_name": "web"},
+    ).json()
+    check(untouched["resource_version"] == old_rv, "Service version preserved after failed call")
+
+    # Real reconfiguration, two Service ports at once.
+    req_path = ROOT / "examples" / "service-reconfigure-request.json"
+    payload = json.loads(req_path.read_text())
+    payload["resource_version"] = old_rv
+    r = client.post("/api/services/reconfigure", json=payload, timeout=10)
+    check(r.status_code == 200, f"reconfigure -> 200 (got {r.status_code}: {r.text})")
+    body = r.json()
+    check(body["backend_count"] == 2, "two ready backends verified")
+    check(body["change_count"] == 2, "both Service ports remapped atomically")
+    port80 = next(p for p in body["changes"] if p["service_port"] == 80)
+    actual = {b["pod_name"]: b["actual_port"] for b in port80["backends"]}
+    check(
+        actual == {"web-pod-a": 8081, "web-pod-b": 18081},
+        "actual port numbers returned per Pod and may differ",
+    )
+    check(body["resource_version"] != old_rv, "resourceVersion bumped on success")
+
+    # Effective query now resolves every ready backend.
+    after = client.get(
+        "/api/services/effective",
+        params={"namespace": "shop", "service_name": "web"},
+    ).json()
+    check(after["ports"][0]["target_port"] == "http-new", "effective config shows new targetPort name")
+    check(after["ports"][0]["ready_backend_count"] == 2, "both backends resolve after remap")
+    check(after["ports"][1]["target_port"] == "metrics-new", "second port remapped too")
+    unresolved_after = {u["pod_name"] for u in after["ports"][0]["unresolved"] or []}
+    check(
+        unresolved_after == {"web-pod-starting", "web-7d9f6b8c5-abcde"},
+        "not-ready matching pods stay listed as unresolved after remap",
+    )
+
+    # A second ready pod appearing later is picked up by the effective query.
+    r = client.post(
+        "/api/restore-jobs",
+        json={
+            "job_id": "service-remap-extra-pod",
+            "namespace": "shop",
+            "objects": [
+                {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                        "name": "web-pod-c",
+                        "namespace": "shop",
+                        "uid": "src-uid-pod-extra",
+                        "labels": {"app": "web"},
+                    },
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "web",
+                                "ports": [
+                                    {"name": "http-new", "containerPort": 38081, "protocol": "TCP"},
+                                    {"name": "metrics-new", "containerPort": 39090, "protocol": "TCP"},
+                                ],
+                            }
+                        ]
+                    },
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                    },
+                }
+            ],
+        },
+    )
+    check(r.status_code == 201 and r.json()["status"] == "completed", "extra ready Pod restored")
+    grown = client.get(
+        "/api/services/effective",
+        params={"namespace": "shop", "service_name": "web"},
+    ).json()
+    check(grown["ready_pod_count"] == 3, "new matching backend included in effective view")
+    names = {b["pod_name"] for b in grown["ports"][0]["backends"]}
+    check("web-pod-c" in names, "late Pod participates with its own port number")
+
+    # Ambiguous port name: a pod with duplicate named container ports aborts.
+    r = client.post(
+        "/api/restore-jobs",
+        json={
+            "job_id": "service-remap-ambiguous-pod",
+            "namespace": "shop",
+            "objects": [
+                {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                        "name": "web-pod-ambiguous",
+                        "namespace": "shop",
+                        "uid": "src-uid-pod-amb",
+                        "labels": {"app": "web"},
+                    },
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "web",
+                                "ports": [
+                                    {"name": "http-v2", "containerPort": 4001, "protocol": "TCP"},
+                                    {"name": "http-v2", "containerPort": 4002, "protocol": "TCP"},
+                                ],
+                            }
+                        ]
+                    },
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                    },
+                }
+            ],
+        },
+    )
+    check(r.status_code == 201, "ambiguous Pod restored")
+    ambiguous = client.post(
+        "/api/services/reconfigure",
+        json={
+            "namespace": "shop",
+            "service_name": "web",
+            "resource_version": grown["resource_version"],
+            "changes": [{"port": 80, "protocol": "TCP", "new_target_port_name": "http-v2"}],
+        },
+    )
+    check(ambiguous.status_code == 400, "ambiguous named port -> 400")
+    issues = ambiguous.json()["detail"]["issues"]
+    check(
+        any("web-pod-ambiguous" in i and "ambiguous" in i and "4001" in i and "4002" in i for i in issues),
+        "ambiguity reason names the pod and both candidates",
+    )
+    still = client.get(
+        "/api/services/effective",
+        params={"namespace": "shop", "service_name": "web"},
+    ).json()
+    check(still["resource_version"] == grown["resource_version"], "failed reconfigure kept version")
+    check(still["ports"][0]["target_port"] == "http-new", "failed reconfigure kept configuration")
+    return body["resource_version"], old_rv
+
+
 def main() -> int:
     workdir = Path(tempfile.mkdtemp(prefix="gsb-e2e-"))
     db_path = workdir / "restore.db"
@@ -218,6 +406,7 @@ def main() -> int:
             phase_lost_receipt(client)
             phase_collision(client)
             phase_pending_tickets(client)
+            reconfigured_rv, pre_reconfigure_rv = phase_service_reconfigure(client)
 
         print("\n=== Stopping server #1 (simulating container restart) ===")
         server.stop()
@@ -261,6 +450,39 @@ def main() -> int:
             check(
                 {"restore-demo-0001", "restore-collision-0001", "pending-after-restart", "crash-midpass"} <= ids,
                 "ticket list endpoint shows all tickets",
+            )
+
+            # Reconfiguration survives the restart: effective config and
+            # resourceVersion come straight from the persisted simulated target.
+            effective = client.get(
+                "/api/services/effective",
+                params={"namespace": "shop", "service_name": "web"},
+            ).json()
+            check(
+                effective["resource_version"] == reconfigured_rv,
+                "reconfigured Service resourceVersion survives restart",
+            )
+            check(effective["ports"][0]["target_port"] == "http-new", "effective targetPort survives restart")
+            check(
+                effective["ready_pod_count"] == 4,
+                "all ready selector-matching backends (a/b/c + ambiguous pod) visible after restart",
+            )
+            port80 = effective["ports"][0]
+            check(
+                port80["ready_backend_count"] == 3,
+                "port 80 resolves on the three pods exposing http-new after restart",
+            )
+            check(
+                {b["pod_name"] for b in port80["backends"]} == {"web-pod-a", "web-pod-b", "web-pod-c"},
+                "per-Pod resolved backends survive restart",
+            )
+            check(
+                any(u["pod_name"] == "web-pod-ambiguous" and "http-new" in u["reason"] for u in port80["unresolved"] or []),
+                "ambiguous pod is reported unresolved for the effective config",
+            )
+            check(
+                pre_reconfigure_rv != reconfigured_rv,
+                "successful reconfiguration had minted a new resourceVersion",
             )
 
         print("\n\033[32mALL E2E CHECKS PASSED\033[0m")
